@@ -1,0 +1,522 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Mensajería WhatsApp con respuestas SI/NO (WhatsApp Cloud API + AWS serverless).
+  Implementa el Manual de Implementación y Operación v1.0 (28/07/2026): carga y
+  validación de clientes, autorización de envío, plantilla con botones SI/NO,
+  webhook con verificación de firma, cierre y clasificación de campañas, y
+  reportes operativos/gerenciales.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+    Description: Ambiente de despliegue (sección 4.3, Fase 6 paso 35).
+  OrgName:
+    Type: String
+    Default: "[Nombre de la organización]"
+    Description: Nombre mostrado en la plantilla (variable {{2}} del Anexo B).
+  CloseCampaignScheduleExpression:
+    Type: String
+    Default: rate(15 minutes)
+    Description: Frecuencia del barrido de campañas vencidas (regla 3.3).
+  MaxIntentosEnvio:
+    Type: Number
+    Default: 5
+    Description: Intentos máximos antes de tratar un error temporal como definitivo (tabla 10.2).
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Correo opcional para suscribirse a las alarmas de CloudWatch. Vacío = sin suscripción.
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+    Tags:
+      proyecto: whatsapp-si-no
+      ambiente: !Ref Stage
+
+Resources:
+  # ---------------------------------------------------------------------
+  # Almacenamiento (sección 5.1)
+  # ---------------------------------------------------------------------
+  IntakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "whatsapp-si-no-intake-${Stage}-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ImportClientsFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: "incoming/" }
+                  - { Name: suffix, Value: ".csv" }
+
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "whatsapp-si-no-reports-${Stage}-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+
+  IntakeBucketInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ImportClientsFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::whatsapp-si-no-intake-${Stage}-${AWS::AccountId}"
+      SourceAccount: !Ref AWS::AccountId
+
+  # ---------------------------------------------------------------------
+  # DynamoDB (sección 9.1)
+  # ---------------------------------------------------------------------
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "whatsapp-si-no-customers-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: ID_CLIENTE, AttributeType: S }
+      KeySchema:
+        - { AttributeName: ID_CLIENTE, KeyType: HASH }
+
+  CampaignsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "whatsapp-si-no-campaigns-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: campaign_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: campaign_id, KeyType: HASH }
+
+  OutboundMessagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "whatsapp-si-no-outbound-messages-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: message_id, AttributeType: S }
+        - { AttributeName: wamid, AttributeType: S }
+        - { AttributeName: campaign_id, AttributeType: S }
+        - { AttributeName: telefono, AttributeType: S }
+        - { AttributeName: creado_en, AttributeType: S }
+      KeySchema:
+        - { AttributeName: message_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: wamid-index
+          KeySchema:
+            - { AttributeName: wamid, KeyType: HASH }
+          Projection: { ProjectionType: ALL }
+        - IndexName: campaign-index
+          KeySchema:
+            - { AttributeName: campaign_id, KeyType: HASH }
+            - { AttributeName: creado_en, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: phone-index
+          KeySchema:
+            - { AttributeName: telefono, KeyType: HASH }
+            - { AttributeName: creado_en, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  InboundResponsesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "whatsapp-si-no-inbound-responses-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: response_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: response_id, KeyType: HASH }
+
+  WebhookEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "whatsapp-si-no-webhook-events-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: event_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: event_id, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expira_en
+        Enabled: true
+
+  # ---------------------------------------------------------------------
+  # Colas de envío y fallos (sección 5.1, 10.2)
+  # ---------------------------------------------------------------------
+  SendQueueDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "whatsapp-si-no-send-dlq-${Stage}.fifo"
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600 # 14 días
+
+  SendQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "whatsapp-si-no-send-${Stage}.fifo"
+      FifoQueue: true
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SendQueueDLQ.Arn
+        maxReceiveCount: 5
+
+  # ---------------------------------------------------------------------
+  # Secretos (sección 10.1) — valores reales se cargan tras el despliegue,
+  # nunca en este repositorio.
+  # ---------------------------------------------------------------------
+  WhatsAppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "whatsapp-si-no/${Stage}/whatsapp-credentials"
+      Description: access_token, app_secret, verify_token y phone_number_id de WhatsApp Cloud API.
+      SecretString: '{"access_token":"REEMPLAZAR","app_secret":"REEMPLAZAR","verify_token":"REEMPLAZAR","phone_number_id":"REEMPLAZAR"}'
+
+  # ---------------------------------------------------------------------
+  # Capa común (common layer)
+  # ---------------------------------------------------------------------
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "whatsapp-si-no-common-${Stage}"
+      ContentUri: src/layers/common/
+      CompatibleRuntimes: [python3.12]
+      RetentionPolicy: Delete
+
+  # ---------------------------------------------------------------------
+  # API (webhook + operación de campañas) con WAF
+  # ---------------------------------------------------------------------
+  WhatsAppApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "whatsapp-si-no-api-${Stage}"
+      StageName: !Ref Stage
+      TracingEnabled: true
+
+  ApiWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "whatsapp-si-no-waf-${Stage}"
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "whatsapp-si-no-waf-${Stage}"
+      Rules:
+        - Name: RateLimitPorIP
+          Priority: 1
+          Action: { Block: {} }
+          Statement:
+            RateBasedStatement: { Limit: 500, AggregateKeyType: IP }
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPorIP
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSManagedRulesCommonRuleSet
+
+  ApiWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Sub "arn:aws:apigateway:${AWS::Region}::/restapis/${WhatsAppApi}/stages/${Stage}"
+      WebACLArn: !GetAtt ApiWebAcl.Arn
+
+  # ---------------------------------------------------------------------
+  # Funciones Lambda
+  # ---------------------------------------------------------------------
+  ImportClientsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-import-clients-${Stage}"
+      CodeUri: functions/import_clients/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          REPORTS_BUCKET: !Ref ReportsBucket
+          CUSTOMERS_TABLE: !Ref CustomersTable
+      Policies:
+        # BucketName literal (no !Ref/!GetAtt a IntakeBucket) para evitar una
+        # dependencia circular entre el rol de esta función y la notificación
+        # S3 -> Lambda configurada en IntakeBucket.
+        - S3ReadPolicy: { BucketName: !Sub "whatsapp-si-no-intake-${Stage}-${AWS::AccountId}" }
+        - S3WritePolicy: { BucketName: !Ref ReportsBucket }
+        - DynamoDBCrudPolicy: { TableName: !Ref CustomersTable }
+
+  CreateCampaignFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-create-campaign-${Stage}"
+      CodeUri: functions/create_campaign/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          CAMPAIGNS_TABLE: !Ref CampaignsTable
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CampaignsTable }
+      Events:
+        CreateCampaign:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WhatsAppApi
+            Path: /campaigns
+            Method: POST
+
+  AuthorizeSendFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-authorize-send-${Stage}"
+      CodeUri: functions/authorize_send/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          REPORTS_BUCKET: !Ref ReportsBucket
+          CAMPAIGNS_TABLE: !Ref CampaignsTable
+          OUTBOUND_MESSAGES_TABLE: !Ref OutboundMessagesTable
+          SEND_QUEUE_URL: !Ref SendQueue
+      Policies:
+        - S3ReadPolicy: { BucketName: !Ref ReportsBucket }
+        - DynamoDBCrudPolicy: { TableName: !Ref CampaignsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref OutboundMessagesTable }
+        - SQSSendMessagePolicy: { QueueName: !GetAtt SendQueue.QueueName }
+      Events:
+        AuthorizeSend:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WhatsAppApi
+            Path: /campaigns/{campaign_id}/authorize
+            Method: POST
+
+  SendMessageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-send-message-${Stage}"
+      CodeUri: functions/send_message/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      ReservedConcurrentExecutions: 5
+      Environment:
+        Variables:
+          CAMPAIGNS_TABLE: !Ref CampaignsTable
+          CUSTOMERS_TABLE: !Ref CustomersTable
+          OUTBOUND_MESSAGES_TABLE: !Ref OutboundMessagesTable
+          WHATSAPP_SECRET_ARN: !Ref WhatsAppSecret
+          ORG_NAME: !Ref OrgName
+          MAX_INTENTOS_ENVIO: !Ref MaxIntentosEnvio
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CampaignsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CustomersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref OutboundMessagesTable }
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref WhatsAppSecret
+      Events:
+        SendQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SendQueue.Arn
+            BatchSize: 1
+
+  WebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-webhook-${Stage}"
+      CodeUri: functions/webhook/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          CUSTOMERS_TABLE: !Ref CustomersTable
+          OUTBOUND_MESSAGES_TABLE: !Ref OutboundMessagesTable
+          INBOUND_RESPONSES_TABLE: !Ref InboundResponsesTable
+          WEBHOOK_EVENTS_TABLE: !Ref WebhookEventsTable
+          WHATSAPP_SECRET_ARN: !Ref WhatsAppSecret
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CustomersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref OutboundMessagesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref InboundResponsesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref WebhookEventsTable }
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref WhatsAppSecret
+      Events:
+        WebhookGet:
+          Type: Api
+          Properties: { RestApiId: !Ref WhatsAppApi, Path: /webhook, Method: GET }
+        WebhookPost:
+          Type: Api
+          Properties: { RestApiId: !Ref WhatsAppApi, Path: /webhook, Method: POST }
+
+  CloseCampaignFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-close-campaign-${Stage}"
+      CodeUri: functions/close_campaign/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Timeout: 60
+      Environment:
+        Variables:
+          CAMPAIGNS_TABLE: !Ref CampaignsTable
+          OUTBOUND_MESSAGES_TABLE: !Ref OutboundMessagesTable
+          GENERATE_REPORT_FUNCTION_NAME: !Ref GenerateReportFunction
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CampaignsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref OutboundMessagesTable }
+        - LambdaInvokePolicy: { FunctionName: !Ref GenerateReportFunction }
+      Events:
+        ScheduledClose:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref CloseCampaignScheduleExpression
+            Input: '{}'
+
+  GenerateReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "whatsapp-si-no-generate-report-${Stage}"
+      CodeUri: functions/generate_report/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Timeout: 60
+      Environment:
+        Variables:
+          REPORTS_BUCKET: !Ref ReportsBucket
+          CAMPAIGNS_TABLE: !Ref CampaignsTable
+          OUTBOUND_MESSAGES_TABLE: !Ref OutboundMessagesTable
+      Policies:
+        - S3WritePolicy: { BucketName: !Ref ReportsBucket }
+        - DynamoDBReadPolicy: { TableName: !Ref CampaignsTable }
+        - DynamoDBReadPolicy: { TableName: !Ref OutboundMessagesTable }
+
+  # ---------------------------------------------------------------------
+  # Monitoreo (sección 10.1, paso 52)
+  # ---------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "whatsapp-si-no-alarms-${Stage}"
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  SendMessageErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "whatsapp-si-no-send-errors-${Stage}"
+      AlarmDescription: Errores en el envío de plantillas (Lambda SendMessage).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref SendMessageFunction }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+
+  WebhookErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "whatsapp-si-no-webhook-errors-${Stage}"
+      AlarmDescription: Errores procesando eventos del webhook.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref WebhookFunction }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+
+  SendDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "whatsapp-si-no-send-dlq-${Stage}"
+      AlarmDescription: Mensajes en la cola de fallidos, requieren revisión (sección 10.2).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - { Name: QueueName, Value: !GetAtt SendQueueDLQ.QueueName }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Description: URL base de la API (webhook en /webhook, campañas en /campaigns).
+    Value: !Sub "https://${WhatsAppApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}/"
+  IntakeBucketName:
+    Value: !Ref IntakeBucket
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+  WhatsAppSecretArn:
+    Description: Reemplazar los valores placeholder tras el despliegue (Fase 4, paso 24).
+    Value: !Ref WhatsAppSecret
+  SendQueueUrl:
+    Value: !Ref SendQueue
+  SendQueueDLQUrl:
+    Value: !Ref SendQueueDLQ
